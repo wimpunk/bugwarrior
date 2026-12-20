@@ -206,3 +206,26 @@ class TestLogseqIssue:
         }
 
         assert task.to_task_data() == expected
+
+
+def test_db_graph_record_normalization():
+    client = LogseqClient("h", 1, "t", "", db_graph=True, task_states=["TODO"])
+    record = {
+        "db/id": 5,
+        "block/uuid": "abc",
+        "block/title": "Do it #tag",
+        "logseq.property/status": {"db/ident": "logseq.property/status.todo"},
+        "logseq.property/priority": {"db/ident": "logseq.property/priority.high"},
+        "logseq.property/deadline": {"block/journal-day": 20260105},
+        "block/page": {"block/title": "Page"},
+    }
+    result = client._normalize_db_record(record)
+    assert result["marker"] == "TODO"
+    assert result["priority"] == "A"
+    assert result["page_title"] == "Page"
+    assert result["content"].split("\n") == [
+        "TODO Do it #tag",
+        "DEADLINE: <2026-01-05 Mon>",
+    ]
+    record["logseq.property/status"] = {"db/ident": "logseq.property/status.done"}
+    assert client._normalize_db_record(record) is None
