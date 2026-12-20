@@ -97,6 +97,19 @@ Priority mapping
 Logseq task priorities ``A``, ``B``, and ``C`` are mapped to the taskwarrior priorities
 ``H``, ``M``, and ``L`` respectively.
 
+Logseq DB graphs
+++++++++++++++++
+
+For Logseq DB-version graphs (tasks stored as block properties rather than
+``TODO`` markers in files), enable ``db_graph``. The ``task_state`` option still
+uses the file-style names; DB statuses map as Backlog=LATER, Todo=TODO,
+Doing=DOING, In review=WAITING, Done=DONE, Canceled=CANCELED.
+
+.. config::
+    :fragment: logseq
+
+    logseq.db_graph = True
+
 Character replacement
 +++++++++++++++++++++
 

@@ -39,13 +39,24 @@ class LogseqConfig(config.ServiceConfig):
     inline_links: bool = True
     import_labels_as_tags: bool = False
     label_template: str = "{{label}}"
+    db_graph: bool = False
 
     only_if_assigned: config.UnsupportedOption[str] = ""
     also_unassigned: config.UnsupportedOption[bool] = False
 
 
 class LogseqClient(Client):
-    def __init__(self, host: str, port: int, token: str, filter: str) -> None:
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        token: str,
+        filter: str,
+        db_graph: bool = False,
+        task_states: list[str] | None = None,
+    ) -> None:
+        self.db_graph = db_graph
+        self.task_states = task_states or []
         self.host = host
         self.port = port
         self.token = token
@@ -96,7 +107,91 @@ class LogseqClient(Client):
             log.fatal("Unable to connect to Logseq HTTP APIs server. %s", ce)
             sys.exit(1)
 
+    # Logseq DB graphs store tasks as blocks with a status property instead of
+    # a file-style marker. Statuses are mapped back to the file-graph markers.
+    DB_STATUS_MARKERS = {
+        "backlog": "LATER",
+        "todo": "TODO",
+        "doing": "DOING",
+        "in-review": "WAITING",
+        "done": "DONE",
+        "canceled": "CANCELED",
+    }
+    DB_PRIORITIES = {"urgent": "A", "high": "A", "medium": "B", "low": "C"}
+
+    @staticmethod
+    def _db_ident_name(value: Any) -> str | None:
+        if isinstance(value, dict):
+            ident = value.get("db/ident") or value.get(":db/ident")
+            if ident:
+                return str(ident).lstrip(":").rsplit(".", 1)[-1].lower()
+        return None
+
+    @staticmethod
+    def _db_date(value: Any) -> str | None:
+        # Dates are either a journal page ref or a timestamp in milliseconds.
+        if isinstance(value, dict):
+            value = value.get("block/journal-day") or value.get(":block/journal-day")
+        if not isinstance(value, (int, float)):
+            return None
+        if value > 99999999:
+            day = datetime.fromtimestamp(value / 1000)
+        else:
+            try:
+                day = datetime.strptime(str(int(value)), "%Y%m%d")
+            except ValueError:
+                return None
+        return f"<{day:%Y-%m-%d %a}>"
+
+    def _normalize_db_record(self, record: dict[str, Any]) -> dict[str, Any] | None:
+        marker = self.DB_STATUS_MARKERS.get(
+            self._db_ident_name(record.get("logseq.property/status")) or ""
+        )
+        if marker is None or marker not in self.task_states:
+            return None
+        title = record.get("block/title") or ""
+        lines = [f"{marker} {title}"]
+        scheduled = self._db_date(record.get("logseq.property/scheduled"))
+        deadline = self._db_date(record.get("logseq.property/deadline"))
+        if scheduled:
+            lines.append(f"SCHEDULED: {scheduled}")
+        if deadline:
+            lines.append(f"DEADLINE: {deadline}")
+        page = record.get("block/page") or {}
+        priority = self.DB_PRIORITIES.get(
+            self._db_ident_name(record.get("logseq.property/priority")) or ""
+        )
+        return {
+            "id": record["db/id"],
+            "uuid": str(record["block/uuid"]),
+            "marker": marker,
+            "content": "\n".join(lines),
+            "priority": priority,
+            "page_title": page.get("block/title") or page.get("block/name"),
+        }
+
+    def _get_db_issues(self) -> list[list[dict[str, Any]]]:
+        query = """
+            [:find (pull ?b [:db/id :block/uuid :block/title
+                             {:logseq.property/status [:db/ident]}
+                             {:logseq.property/priority [:db/ident]}
+                             {:logseq.property/scheduled [:block/journal-day]}
+                             {:logseq.property/deadline [:block/journal-day]}
+                             {:block/page [:block/title :block/name]}])
+                :where [?b :logseq.property/status _]]
+        """
+        result = self._datascript_query(query)
+        if isinstance(result, dict) and "error" in result:
+            log.fatal(
+                "Error querying Logseq: %s using query %s", result["error"], query
+            )
+            sys.exit(1)
+        records = (self._normalize_db_record(r[0]) for r in result)
+        return [[r] for r in records if r is not None]
+
     def get_issues(self) -> Any:
+        if self.db_graph:
+            return self._get_db_issues()
         query = f"""
             [:find (pull ?b [*])
                 :where [?b :block/marker ?marker]
@@ -171,16 +266,19 @@ class LogseqService(Service):
             port=self.config.port,
             token=self.token,
             filter=filter,
+            db_graph=self.config.db_graph,
+            task_states=list(self.config.task_state),
         )
 
     def issues(self) -> Iterator[Task]:
         graph_name = self.client.get_graph_name()
         for issue in self.client.get_issues():
-            parent_page = self.client.get_page(issue[0]["parent"]["id"])
             issue[0]["graph"] = graph_name
-            issue[0]["page_title"] = (
-                parent_page["originalName"] if parent_page else None
-            )
+            if not self.config.db_graph:
+                parent_page = self.client.get_page(issue[0]["parent"]["id"])
+                issue[0]["page_title"] = (
+                    parent_page["originalName"] if parent_page else None
+                )
             yield self.get_task_for_record(issue[0])
 
     # replace characters that cause escaping issues like [] and "
