@@ -277,6 +277,12 @@ class LogseqService(Service):
         graph_name = self.client.get_graph_name()
         if self.client.is_db_graph():
             for record in self.client.get_db_issues():
+                # A block with a state but no text has no description, which bugwarrior rejects.
+                if not self.get_formatted_title(record).strip():
+                    log.warning(
+                        "Skipping Logseq block %s with no title text", record["uuid"]
+                    )
+                    continue
                 record["graph"] = graph_name
                 yield self.get_task_for_record(record)
             return

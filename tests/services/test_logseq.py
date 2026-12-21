@@ -232,6 +232,37 @@ class TestLogseqIssue:
         assert task["logseqpage"] == "Jul 1st, 2025"
         service.client.get_page.assert_not_called()
 
+    def test_issues_db_graph_skips_empty_title(self, service, added_fields):
+        # A TODO block with no text would otherwise produce an empty description
+        service.client.get_graph_name.return_value = added_fields["graph"]
+        service.client.is_db_graph.return_value = True
+        service.client.get_db_issues.return_value = [
+            {
+                "id": 7147,
+                "uuid": "6b268963-d8a2-4974-bf0d-71c9c8b64f81",
+                "content": "",
+                "marker": "TODO",
+                "page_title": "2024-11-04",
+                "priority": None,
+                "db_scheduled": None,
+                "db_deadline": None,
+            },
+            {
+                "id": 7146,
+                "uuid": "66699a83-3ee0-4edc-81c6-a24c9b80bec6",
+                "content": "Do something",
+                "marker": "TODO",
+                "page_title": "Jul 1st, 2025",
+                "priority": None,
+                "db_scheduled": None,
+                "db_deadline": None,
+            },
+        ]
+
+        tasks = [task.to_task_data() for task in service.issues()]
+
+        assert [task["logseqtitle"] for task in tasks] == ["Do something"]
+
     def test_to_taskwarrior_db_record(self, service, added_fields):
         # DB graph titles have no state prefix and dates come from properties
         record = {
