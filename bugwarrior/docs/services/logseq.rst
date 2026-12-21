@@ -58,6 +58,9 @@ the one of the authorization tokens set in Logseq HTTP APIs server settings.
     logseq.token = mybugwarrioraccesstoken
 
 
+This service supports both Logseq file graphs and Logseq 2.0 DB graphs. The graph type is detected
+automatically when bugwarrior runs. For DB graphs, see `DB graphs`_ below.
+
 Task filters
 ++++++++++++
 
@@ -67,7 +70,7 @@ By default the service will import all tasks in an active tasks states
     DOING, TODO, NOW, LATER, IN-PROGRESS, WAIT, WAITING
 
 You can override this filter by setting the ``task_state`` option to a 
-comma separated list of required task states.
+comma separated list of required task states. This option applies to file graphs only.
 
 .. config::
     :fragment: logseq
@@ -96,6 +99,17 @@ Priority mapping
 
 Logseq task priorities ``A``, ``B``, and ``C`` are mapped to the taskwarrior priorities
 ``H``, ``M``, and ``L`` respectively.
+
+DB graphs
++++++++++
+
+In Logseq 2.0 DB graphs, tasks are read from the database rather than from the markdown files.
+The following differences apply:
+
+- The open states ``BACKLOG``, ``TODO``, ``DOING``, and ``IN-REVIEW`` are imported. ``task_state`` is ignored.
+- ``BACKLOG``, ``TODO``, ``DOING``, and ``IN-REVIEW`` map to ``pending``.
+- Scheduled and deadline dates come from the task's date properties.
+- Only the task title is imported. The block body is not imported as annotations.
 
 Character replacement
 +++++++++++++++++++++

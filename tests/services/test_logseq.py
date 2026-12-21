@@ -176,6 +176,7 @@ class TestLogseqIssue:
 
     def test_issues(self, service, record, added_fields, page):
         service.client.get_graph_name.return_value = added_fields["graph"]
+        service.client.is_db_graph.return_value = False
         service.client.get_issues.return_value = [[record]]
         service.client.get_page.return_value = page
         task = next(service.issues())
@@ -206,3 +207,87 @@ class TestLogseqIssue:
         }
 
         assert task.to_task_data() == expected
+
+    def test_issues_db_graph(self, service, added_fields):
+        service.client.get_graph_name.return_value = added_fields["graph"]
+        service.client.is_db_graph.return_value = True
+        service.client.get_db_issues.return_value = [
+            {
+                "id": 7146,
+                "uuid": "66699a83-3ee0-4edc-81c6-a24c9b80bec6",
+                "content": "Do something",
+                "marker": "TODO",
+                "page_title": "Jul 1st, 2025",
+                "priority": "A",
+                "db_scheduled": None,
+                "db_deadline": datetime.datetime(2025, 7, 31),
+            }
+        ]
+
+        task = next(service.issues()).to_task_data()
+
+        assert task["status"] == "pending"
+        assert task["priority"] == "H"
+        assert task["due"] == datetime.datetime(2025, 7, 31)
+        assert task["logseqpage"] == "Jul 1st, 2025"
+        service.client.get_page.assert_not_called()
+
+    def test_to_taskwarrior_db_record(self, service, added_fields):
+        # DB graph titles have no state prefix and dates come from properties
+        record = {
+            "id": 7146,
+            "uuid": "66699a83-3ee0-4edc-81c6-a24c9b80bec6",
+            "content": "Do something #TestTag",
+            "marker": "DOING",
+            "page_title": "Jul 1st, 2025",
+            "priority": None,
+            "db_scheduled": datetime.datetime(2025, 7, 1),
+            "db_deadline": None,
+        }
+
+        actual = service.to_taskwarrior(record | added_fields).to_task_data()
+
+        assert actual["logseqtitle"] == "Do something #TestTag"
+        assert actual["status"] == "pending"
+        assert actual["scheduled"] == datetime.datetime(2025, 7, 1)
+        assert actual["due"] is None
+
+
+class TestLogseqClientDbIssues:
+    def test_get_db_issues_normalizes_rows(self):
+        client = LogseqClient(host="localhost", port=12315, token="t", filter="")
+        client._datascript_query = mock.MagicMock(
+            side_effect=[
+                [
+                    [
+                        7146,
+                        "uuid-1",
+                        "Do it",
+                        ":logseq.property/status.doing",
+                        "Jul 1st",
+                        1751328000000,
+                        0,
+                    ],
+                    [
+                        7147,
+                        "uuid-2",
+                        "Later",
+                        ":logseq.property/status.backlog",
+                        "Jul 2nd",
+                        0,
+                        0,
+                    ],
+                ],
+                [[7146, ":logseq.property/priority.low"]],
+            ]
+        )
+
+        records = client.get_db_issues()
+
+        assert records[0]["marker"] == "DOING"
+        assert records[0]["priority"] == "C"
+        assert records[0]["db_scheduled"] == datetime.datetime(2025, 7, 1)
+        assert records[0]["db_deadline"] is None
+        assert records[1]["marker"] == "BACKLOG"
+        assert records[1]["priority"] is None
+        assert records[1]["db_scheduled"] is None

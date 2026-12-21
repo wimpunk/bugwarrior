@@ -1,5 +1,5 @@
 from collections.abc import Iterator
-from datetime import datetime
+from datetime import UTC, datetime
 import logging
 import re
 import sys
@@ -14,6 +14,30 @@ from bugwarrior.services import Client, Service
 from bugwarrior.task import Date, Status, String, Task, Udas
 
 log = logging.getLogger(__name__)
+
+# Open task statuses of a Logseq 2.0 DB graph, keyed by their :db/ident, and the
+# file-graph marker each one is reported as.
+DB_STATUS_MARKERS = {
+    ":logseq.property/status.backlog": "BACKLOG",
+    ":logseq.property/status.todo": "TODO",
+    ":logseq.property/status.doing": "DOING",
+    ":logseq.property/status.in-review": "IN-REVIEW",
+}
+
+# DB graph priorities mapped to the file-graph priority markers.
+DB_PRIORITY_MARKERS = {
+    ":logseq.property/priority.urgent": "A",
+    ":logseq.property/priority.high": "A",
+    ":logseq.property/priority.medium": "B",
+    ":logseq.property/priority.low": "C",
+}
+
+
+def _epoch_ms_to_datetime(ms: int) -> datetime | None:
+    # DB graph dates are epoch milliseconds at UTC midnight; 0 means unset.
+    if not ms:
+        return None
+    return datetime.fromtimestamp(ms / 1000, tz=UTC).replace(tzinfo=None)
 
 
 class LogseqConfig(config.ServiceConfig):
@@ -73,7 +97,7 @@ class LogseqClient(Client):
             response = requests.post(
                 f"http://{self.host}:{self.port}/api",
                 headers=self.headers,
-                json={"method": "logseq.getCurrentGraph", "args": []},
+                json={"method": "logseq.App.getCurrentGraph", "args": []},
             )
             return self.json_response(response)
         except requests.exceptions.ConnectionError as ce:
@@ -89,7 +113,7 @@ class LogseqClient(Client):
             response = requests.post(
                 f"http://{self.host}:{self.port}/api",
                 headers=self.headers,
-                json={"method": "logseq.getPage", "args": [page_id]},
+                json={"method": "logseq.Editor.getPage", "args": [page_id]},
             )
             return self.json_response(response)
         except requests.exceptions.ConnectionError as ce:
@@ -110,6 +134,80 @@ class LogseqClient(Client):
             )
             sys.exit(1)
         return result
+
+    def is_db_graph(self) -> bool:
+        try:
+            response = requests.post(
+                f"http://{self.host}:{self.port}/api",
+                headers=self.headers,
+                json={"method": "logseq.Editor.checkCurrentIsDbGraph", "args": []},
+            )
+            # Logseq builds without this method answer with an error; those are file graphs.
+            if response.status_code != 200:
+                return False
+            return response.json() is True
+        except requests.exceptions.ConnectionError as ce:
+            log.fatal("Unable to connect to Logseq HTTP APIs server. %s", ce)
+            sys.exit(1)
+
+    def get_db_issues(self) -> list[dict[str, Any]]:
+        # DB graphs keep the status, priority and dates as properties, not in the text.
+        statuses = " ".join(f'"{status}"' for status in DB_STATUS_MARKERS)
+        query = f"""
+            [:find ?b ?uuid ?title ?status ?page-title ?scheduled ?deadline
+                :where
+                [?b :block/uuid ?uuid]
+                [?b :block/title ?title]
+                [?b :block/page ?p]
+                [?p :block/title ?page-title]
+                [?b :logseq.property/status ?s]
+                [?s :db/ident ?status-ident]
+                [(str ?status-ident) ?status]
+                [(contains? #{{{statuses}}} ?status)]
+                [(get-else $ ?b :logseq.property/scheduled 0) ?scheduled]
+                [(get-else $ ?b :logseq.property/deadline 0) ?deadline]
+            ]
+        """
+        result = self._datascript_query(query)
+        if isinstance(result, dict) and "error" in result:
+            log.fatal(
+                "Error querying Logseq: %s using query %s", result["error"], query
+            )
+            sys.exit(1)
+        # Priority is optional, and a missing one cannot be expressed as a get-else default
+        # because the entity default must be a valid id. Look it up separately.
+        priority_query = """
+            [:find ?b ?priority-ident
+                :where
+                [?b :logseq.property/priority ?priority-entity]
+                [?priority-entity :db/ident ?priority-ident]
+            ]
+        """
+        priorities = {
+            block_id: DB_PRIORITY_MARKERS.get(priority_ident)
+            for block_id, priority_ident in self._datascript_query(priority_query)
+        }
+        return [
+            {
+                "id": block_id,
+                "uuid": uuid,
+                "content": title,
+                "marker": DB_STATUS_MARKERS[status],
+                "page_title": page_title,
+                "priority": priorities.get(block_id),
+                "db_scheduled": _epoch_ms_to_datetime(scheduled),
+                "db_deadline": _epoch_ms_to_datetime(deadline),
+            }
+            for (
+                block_id,
+                uuid,
+                title,
+                status,
+                page_title,
+                scheduled,
+                deadline,
+            ) in result
+        ]
 
 
 class LogseqUdas(Udas):
@@ -155,6 +253,8 @@ class LogseqService(Service):
         "LATER": "pending",
         "WAIT": "pending",
         "WAITING": "pending",
+        "BACKLOG": "pending",
+        "IN-REVIEW": "pending",
         "DONE": "completed",
         "CANCELED": "deleted",
         "CANCELLED": "deleted",
@@ -175,6 +275,12 @@ class LogseqService(Service):
 
     def issues(self) -> Iterator[Task]:
         graph_name = self.client.get_graph_name()
+        if self.client.is_db_graph():
+            for record in self.client.get_db_issues():
+                record["graph"] = graph_name
+                yield self.get_task_for_record(record)
+            return
+
         for issue in self.client.get_issues():
             parent_page = self.client.get_page(issue[0]["parent"]["id"])
             issue[0]["graph"] = graph_name
@@ -208,11 +314,12 @@ class LogseqService(Service):
     # get an optimized and formatted title
     def get_formatted_title(self, record: dict[str, Any]) -> str:
         # use first line only and remove state and priority
+        # DB graph titles have no state prefix, so only strip it when present
+        first_line = record["content"].split("\n")[0]  # only use first line
+        state_prefix = self.get_logseq_state(record) + " "
+        first_line = first_line.removeprefix(state_prefix)
         first_line = (
-            record["content"]
-            .split("\n")[0]  # only use first line
-            .split(self.get_logseq_state(record) + " ")[1]  # remove state marker
-            .replace("[#A] ", "")  # remove priority markers
+            first_line.replace("[#A] ", "")  # remove priority markers
             .replace("[#B] ", "")
             .replace("[#C] ", "")
         )
@@ -313,9 +420,12 @@ class LogseqService(Service):
         return self.get_logseq_state(record) in ["WAIT", "WAITING"]
 
     def to_taskwarrior(self, record: dict[str, Any]) -> LogseqTask:
-        annotations, scheduled_date, deadline_date = self.get_annotations_from_content(
-            record["content"]
+        annotations, content_scheduled, content_deadline = (
+            self.get_annotations_from_content(record["content"])
         )
+        # DB graphs keep the dates as properties rather than in the content
+        scheduled_date = record.get("db_scheduled") or content_scheduled
+        deadline_date = record.get("db_deadline") or content_deadline
         wait_date = min(
             [d for d in [scheduled_date, deadline_date, self.SOMEDAY] if d is not None]
         )
